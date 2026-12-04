@@ -10,7 +10,7 @@
 //    it go first; songs from playlists that mention the origin are trusted.
 // 4. Spread artists out. More comes from the next playlists as you listen.
 import { searchPlaylists, browseCollection, type WebSong } from './ytBrowse';
-import { findSimilarSeed, similarRadio } from './similarRadio';
+import { blendRadio, findArtistSeeds, findSimilarSeed, similarRadio } from './similarRadio';
 import { MOOD_TAGS, tagHits, tasteNeighbourhood } from './tasteNeighbourhood';
 import { affinity, artistKey, languageFit, loadProfiles, loadTaste, queueArtists, songLanguage, tagFit, voiceFit, type Taste, skipPenalty } from './taste';
 
@@ -115,7 +115,7 @@ const WANTS_OLD = /\b(old|oldies|classic|retro|vintage|throwback|[5-9]0s|19[5-9]
 // Words that say nothing about the music on their own.
 const FILLER = new Set(['music', 'songs', 'song', 'playlist', 'mix', 'radio', 'some', 'the', 'and', 'of', 'a', 'an', 'with', 'for', 'like', 'that', 'is', 'vibes', 'vibe', 'type', 'kind']);
 
-export type PromptState = { q: string; used: string[]; todo?: string[]; seed?: string };
+export type PromptState = { q: string; used: string[]; todo?: string[]; seed?: string; seeds?: string[]; heard?: string[] };
 // `liked`: artists in this batch you already love (their keys), for mixing in your own songs.
 export type PromptBatch = { songs: WebSong[]; state: PromptState | null; picked: string[]; liked: string[]; debug?: string[] };
 
@@ -174,12 +174,34 @@ function curated(songs: WebSong[]): boolean {
   return top / songs.length < 0.4 && counts.size >= Math.min(8, songs.length / 3);
 }
 
+// A word that describes music rather than naming an artist.
+const VOCAB = new Set([...FILLER, 'niche', 'underground', 'new', 'old', 'best', 'top', 'hits', 'good', 'some', 'more', 'feel', 'mood', 'night', 'day']);
+function isVocab(w: string): boolean {
+  return VOCAB.has(w) || !!moodOf(w) || !!styleOf(w) || ORIGINS.some((o) => o.words.includes(w)) || Object.values(STYLES).some((l) => l.includes(w));
+}
+// The feel words of an artist blend → genre tags to lift, and whether to push slow songs down.
+const UPBEAT = /\b(upbeat|up-beat|happy|energetic|energy|dance|danceable|groovy|groove|funky|fun|bouncy|lively|hype|party|fast|bright|sunny|cheerful)\b/i;
+const SLOWISH = /\b(slow|chill|calm|mellow|sad|soft|sleepy|quiet|ballads?)\b/i;
+function blendFeel(extra: string, whole?: string) {
+  // On continuations only the prompt is kept: take the feel words from it again.
+  const text = whole ?? extra;
+  const { moods, styles } = parse(text);
+  const latin = (w: string) => /^[a-z0-9 &'/-]+$/.test(w);
+  const wanted = [...new Set([...moods.flatMap((m) => MOOD_TAGS[m] ?? []), ...styles.flatMap((st) => [st, ...(STYLES[st] ?? [])].filter(latin))])];
+  if (UPBEAT.test(text)) wanted.push('funk', 'disco', 'indie pop', 'city pop', 'dance', 'synth-pop', 'garage rock');
+  return { wanted, upbeat: UPBEAT.test(text), slow: !UPBEAT.test(text) && SLOWISH.test(text) };
+}
+
 export async function promptRadio(q: string, state: PromptState | null): Promise<PromptBatch> {
   // "Similar to <artist>" / "like <artist>": a radio of artists like that one.
+  if (state?.seeds) return blendRadio(q, state, null, blendFeel(q, state.q));
   if (state?.todo || state?.seed) return similarRadio(q, state);
   if (!state) {
     const seed = await findSimilarSeed(q);
     if (seed) return similarRadio(q, null, seed);
+    // Named artists ("hyukoh + sultan of the disco with an upbeat feel"): their songs + artists like them.
+    const artists = TASTE_ME.test(q) ? null : await findArtistSeeds(q, isVocab).catch(() => null);
+    if (artists) return blendRadio(q, null, artists, blendFeel(artists.extra));
   }
   const { origin, originWord, feel, moods, styles, scene, wantsOld } = parse(q);
   const used = new Set(state?.used ?? []);
@@ -451,6 +473,8 @@ export function decodeState(token: string): PromptState | null {
       used: s.used.slice(0, 80).map(String),
       ...(Array.isArray(s.todo) ? { todo: s.todo.slice(0, 40).map(String) } : {}),
       ...(typeof s.seed === 'string' ? { seed: s.seed } : {}),
+      ...(Array.isArray(s.seeds) ? { seeds: s.seeds.slice(0, 4).map(String) } : {}),
+      ...(Array.isArray(s.heard) ? { heard: s.heard.slice(0, 60).map(String) } : {}),
     };
   } catch {
     return null;
