@@ -1043,6 +1043,18 @@ Main tables: `tracks`, `track_sources`, `playlists`, `playlist_items`,
   returned: `select at, message, detail from client_events where kind='radio'
   order by at desc limit 10;` — if a blend falls back to a word radio in the
   app but not in try-prompt.yml, the searches there show why.
+- **Play next without a hitch (2026-12-04, owner: "a hitch when I queue a song
+  to play next", Spotify in-hub mode):** Play next / Add to queue called
+  `resyncSpotify` → `resyncNow`, which restarted the current song at its spot
+  with a new list. Now `queueIntoSpotify` puts the new songs into Spotify's own
+  queue (`/me/player/queue`, plays right after the current song, FIFO) when
+  they come right after the songs already queued; the run gets `qd[]` (which
+  positions are queued), `ctx` grows, and `remapRun` re-points `run.idx` at the
+  moved hub positions. `pendingExtrasRef` = `queuedAhead` (queued songs not yet
+  reached, wherever they sit). Anything else (shuffle changes, reorders, a
+  refused queue call) still restarts as before. A song Spotify doesn't have
+  (YouTube-only) no longer changes Spotify at all, only the positions.
+  Diary: 'queued without restarting'.
 - **Whole discography (2026-11-19, owner: play an artist's whole discography,
   not just top songs; sortable by popular now / most plays / release order):**
   artist pages have a "Whole discography ›" card → `/web/songs/<UC id>?name=&sort=`

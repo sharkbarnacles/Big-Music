@@ -279,7 +279,8 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const tokenRef = useRef(0); // increases on every new play, so stale replies are ignored
   // The Spotify line-up: `ids` the songs it should play in order, `sent` how many
   // of them Spotify has been given so far (10 at a time; more get added while the hub is open).
-  const runRef = useRef<{ ids: string[]; idx: number[]; sent: number; topping?: boolean; list?: boolean; ctx?: number } | null>(null);
+  // qd[k]: song k went into Spotify's own queue (plays right after the current song, before the rest of the list).
+  const runRef = useRef<{ ids: string[]; idx: number[]; sent: number; topping?: boolean; list?: boolean; ctx?: number; qd?: boolean[] } | null>(null);
   // How many songs the hub added to Spotify's queue (to keep a list going)
   // that Spotify hasn't reached yet. Spotify keeps its queue across new
   // starts, so they'd play after the next start's first song (owner
@@ -1749,7 +1750,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         if (auto && document.hidden) claimLockScreen();
       }
       if (run.list) {
-        pendingExtrasRef.current = Math.max(0, run.ids.length - 1 - Math.max(pos, (run.ctx ?? run.ids.length) - 1));
+        pendingExtrasRef.current = queuedAhead(run, pos);
         extendSpotify(pos);
       }
 
@@ -1842,8 +1843,9 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         if (!ok || runRef.current !== run) break;
         run.ids.push(a.id);
         run.idx.push(a.j);
+        (run.qd ??= [])[run.ids.length - 1] = true;
         run.sent = run.ids.length;
-        pendingExtrasRef.current = Math.max(0, run.ids.length - 1 - Math.max(pos, (run.ctx ?? run.ids.length) - 1));
+        pendingExtrasRef.current = queuedAhead(run, pos);
         added++;
       }
     } finally {
@@ -1886,14 +1888,101 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     // New songs from YouTube get their Spotify versions looked up first.
     findSpotifyVersions(indexRef.current).then(resyncNow);
   };
+  // Songs in Spotify's own queue that it hasn't reached yet (they survive a new start).
+  function queuedAhead(run: NonNullable<typeof runRef.current>, pos: number) {
+    let n = 0;
+    for (let k = pos + 1; k < run.ids.length; k++) if (run.qd?.[k]) n++;
+    return n;
+  }
+  // Play next / Add to queue in the in-hub player (owner 2026-12-04: "a hitch
+  // when I queue a song to play next" — the hub restarted the current song to
+  // hand Spotify a new list). Now the new songs go into Spotify's own queue,
+  // which plays them right after the current song without touching it.
+  // Spotify plays its queue first-in first-out, so this only works when the
+  // new songs come right after the songs already queued; otherwise false.
+  const queueIntoSpotify = async (ids: string[], hub: { id: string; j: number }[]): Promise<boolean> => {
+    const run = runRef.current;
+    const device = sdkDeviceRef.current;
+    if (!run?.list || !sdkLiveRef.current || !device || extendingRef.current || startingRef.current || repeatRef.current === 'one') return false;
+    const pos = run.idx.indexOf(indexRef.current);
+    if (pos < 0 || run.sent < run.ids.length) return false;
+    const remaining = run.ids.slice(pos);
+    if (ids[0] !== remaining[0]) return false;
+    let m = 0; // songs already in Spotify's queue right after the current one
+    while (run.qd?.[pos + 1 + m]) m++;
+    if (ids.slice(1, 1 + m).join() !== remaining.slice(1, 1 + m).join()) return false;
+    const rest = remaining.slice(1 + m);
+    let n = 0;
+    for (let tryN = 1; tryN <= 20 && !n; tryN++) {
+      const after = ids.slice(1 + m + tryN);
+      const k = Math.min(after.length, rest.length);
+      if (ids.length >= 1 + m + tryN && after.slice(0, k).join() === rest.slice(0, k).join()) n = tryN;
+    }
+    if (!n) return false;
+    const fresh = ids.slice(1 + m, 1 + m + n);
+    const total = remaining.length + n;
+    if (hub.length < total) return false; // the hub's window is shorter than Spotify's list: start again instead
+    extendingRef.current = true;
+    let queued = 0;
+    try {
+      for (const id of fresh) {
+        let ok = false;
+        for (let attempt = 0; attempt < 2 && !ok; attempt++) {
+          const t = await getSpotifyToken(attempt > 0);
+          if (!t) break;
+          const r = await fetch(
+            `https://api.spotify.com/v1/me/player/queue?uri=${encodeURIComponent(`spotify:track:${id}`)}&device_id=${encodeURIComponent(device)}`,
+            { method: 'POST', headers: { Authorization: `Bearer ${t}` } },
+          ).catch(() => null);
+          if (r?.ok) ok = true;
+          else if (r?.status !== 401) break;
+        }
+        if (!ok || runRef.current !== run) break;
+        queued++;
+      }
+    } finally {
+      extendingRef.current = false;
+    }
+    if (runRef.current !== run) return true;
+    // The line-up as Spotify will now play it: current, queued, new, the rest.
+    const oldQd = run.qd ?? [];
+    const insertAt = pos + 1 + m;
+    run.ids.splice(insertAt, 0, ...fresh.slice(0, queued));
+    run.qd = [...oldQd.slice(0, insertAt), ...fresh.slice(0, queued).map(() => true), ...oldQd.slice(insertAt)];
+    if ((run.ctx ?? run.ids.length) > insertAt - 1) run.ctx = (run.ctx ?? 0) + queued;
+    run.sent = run.ids.length;
+    remapRun(run, pos, hub);
+    pendingExtrasRef.current = queuedAhead(run, pos);
+    if (queued < fresh.length) {
+      clientLog('spotify', 'queueing next songs refused, starting again', { queued, wanted: fresh.length });
+      return false;
+    }
+    clientLog('spotify', 'queued without restarting', { songs: queued, alreadyQueued: m });
+    return true;
+  };
+  // After songs were added to the hub's queue, its positions moved: point
+  // Spotify's line-up (from the current song on) at the right hub songs again.
+  function remapRun(run: NonNullable<typeof runRef.current>, pos: number, hub: { id: string; j: number }[]) {
+    let h = 0;
+    for (let k = pos; k < run.ids.length; k++) {
+      let f = h;
+      while (f < hub.length && hub[f].id !== run.ids[k]) f++;
+      if (f >= hub.length) continue;
+      run.idx[k] = hub[f].j;
+      h = f + 1;
+    }
+  }
+
   const resyncNow = () => {
     if (engineRef.current !== 'spotify' || !runRef.current) return;
     const list = queueRef.current;
     const ids: string[] = [];
-    for (let j = indexRef.current; j < list.length && j < indexRef.current + 150 && ids.length < 50; j++) {
+    const hub: { id: string; j: number }[] = [];
+    for (let j = indexRef.current; j < list.length && j < indexRef.current + 150; j++) {
       const c = decide(list[j], videoRef.current);
       if (c.engine !== 'spotify') continue;
-      ids.push(c.id);
+      hub.push({ id: c.id, j });
+      if (ids.length < 50) ids.push(c.id);
     }
     const run = runRef.current;
     const start = run.idx.indexOf(indexRef.current);
@@ -1901,7 +1990,13 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     // Compare only the songs both cover (Spotify may already have more queued,
     // or the hub may know more): a real change is a different song in there.
     const k = Math.min(ids.length, remaining.length);
-    if (k === 0 || ids.slice(0, k).join() !== remaining.slice(0, k).join()) {
+    if (k > 0 && ids.slice(0, k).join() === remaining.slice(0, k).join()) {
+      // Same songs for Spotify (e.g. a YouTube-only song was added): only the hub's positions moved.
+      remapRun(run, start, hub);
+      return;
+    }
+    queueIntoSpotify(ids, hub).then((done) => {
+      if (done || engineRef.current !== 'spotify' || runRef.current !== run) return;
       const wasPlaying = playingRef.current;
       playAt(indexRef.current, { positionMs: currentProgress() }).then(() => {
         if (!wasPlaying) {
@@ -1909,7 +2004,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
           spotifyAction('action=pause').then(() => setPlay(false));
         }
       });
-    }
+    });
   };
 
   // ── Controls ────────────────────────────────────────────────────────
