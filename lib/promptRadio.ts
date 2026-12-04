@@ -10,7 +10,8 @@
 //    it go first; songs from playlists that mention the origin are trusted.
 // 4. Spread artists out. More comes from the next playlists as you listen.
 import { searchPlaylists, browseCollection, type WebSong } from './ytBrowse';
-import { blendRadio, findArtistSeeds, findSimilarSeed, similarRadio } from './similarRadio';
+import { blendRadio, findArtistSeeds, findSimilarSeed, similarRadio, type ArtistLog } from './similarRadio';
+import { db } from './db';
 import { MOOD_TAGS, tagHits, tasteNeighbourhood } from './tasteNeighbourhood';
 import { affinity, artistKey, languageFit, loadProfiles, loadTaste, queueArtists, songLanguage, tagFit, voiceFit, type Taste, skipPenalty } from './taste';
 
@@ -200,7 +201,20 @@ export async function promptRadio(q: string, state: PromptState | null): Promise
     const seed = await findSimilarSeed(q);
     if (seed) return similarRadio(q, null, seed);
     // Named artists ("hyukoh + sultan of the disco with an upbeat feel"): their songs + artists like them.
-    const artists = TASTE_ME.test(q) ? null : await findArtistSeeds(q, isVocab).catch(() => null);
+    const log: ArtistLog = [];
+    let failed = '';
+    const artists = TASTE_ME.test(q)
+      ? null
+      : await findArtistSeeds(q, isVocab, log).catch((e) => {
+          failed = String(e);
+          return null;
+        });
+    // Diary: which way the words went (select * from client_events where kind='radio' order by at desc).
+    await Promise.resolve(
+      db()
+        .from('client_events')
+        .insert({ kind: 'radio', message: artists ? `artist blend: ${artists.artists.map((a) => a.name).join(' + ')}` : 'word radio (no artists found)', detail: { q, log, extra: artists?.extra ?? null, failed: failed || null } }),
+    ).catch(() => {});
     if (artists) return blendRadio(q, null, artists, blendFeel(artists.extra));
   }
   const { origin, originWord, feel, moods, styles, scene, wantsOld } = parse(q);

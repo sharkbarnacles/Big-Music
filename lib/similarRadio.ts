@@ -115,33 +115,49 @@ const LEAD = /^(?:(?:play|start|make|give me)\s+)?(?:a|an|some)?\s*(?:radio|mix|
 
 export type ArtistSeeds = { artists: { id: string; name: string }[]; extra: string };
 
-async function findArtist(name: string): Promise<{ id: string; name: string } | null> {
-  const want = simple(name);
+// What the artist check saw, for the diary (client_events kind 'radio').
+export type ArtistLog = { name: string; results: string[]; error?: string; hit?: string }[];
+
+const bare = (s: string) => simple(s.replace(/^the\s+/i, '').replace(/\s*\([^)]*\)\s*/g, ' '));
+async function findArtist(name: string, log?: ArtistLog): Promise<{ id: string; name: string } | null> {
+  const want = bare(name);
   if (want.length < 2) return null;
-  const found = await searchArtists(name).catch(() => []);
-  const hit = found.slice(0, 5).find((a) => simple(a.title) === want);
+  let found: Awaited<ReturnType<typeof searchArtists>> = [];
+  let error: string | undefined;
+  // One retry: a single failed search shouldn't turn a blend into a word radio.
+  for (let i = 0; i < 2 && !found.length; i++) {
+    try {
+      found = await searchArtists(name);
+    } catch (e) {
+      error = String((e as Error).message ?? e);
+    }
+  }
+  const hit = found.slice(0, 6).find((a) => bare(a.title) === want);
+  log?.push({ name, results: found.slice(0, 4).map((a) => a.title), ...(error && !found.length ? { error } : {}), ...(hit ? { hit: hit.title } : {}) });
   return hit ? { id: hit.id, name: hit.title } : null;
 }
 
 // Does the prompt name artists? `vocab(word)` says a word is a mood/style/
 // origin word: a prompt made only of those ("chill thai") is never looked up.
-export async function findArtistSeeds(q: string, vocab: (w: string) => boolean): Promise<ArtistSeeds | null> {
-  const raw = q.trim().replace(/[.!?]+$/, '');
+export async function findArtistSeeds(q: string, vocab: (w: string) => boolean, log?: ArtistLog): Promise<ArtistSeeds | null> {
+  // Words in brackets are the feel: "hyukoh + sultan of the disco (upbeat)".
+  const bracketed = [...q.matchAll(/[([{]([^)\]}]*)[)\]}]/g)].map((m) => m[1].trim()).filter(Boolean).join(' ');
+  const raw = q.replace(/[([{][^)\]}]*[)\]}]/g, ' ').replace(/\s+/g, ' ').trim().replace(/[.!?]+$/, '');
   if (!raw || raw.length > 120) return null;
   const words = (t: string) => t.toLowerCase().split(/[^\p{L}\p{N}-]+/u).filter(Boolean);
   const onlyVocab = (t: string) => words(t).length > 0 && words(t).every(vocab);
   if (onlyVocab(raw)) return null;
   // The whole prompt as one artist first ("Death Cab for Cutie", "Simon & Garfunkel").
-  const whole = await findArtist(raw.replace(LEAD, ''));
-  if (whole) return { artists: [whole], extra: '' };
+  const whole = await findArtist(raw.replace(LEAD, ''), log);
+  if (whole) return { artists: [whole], extra: bracketed };
   // The feel words go after the last name: cut them off first.
   const feelAt = raw.search(FEEL_START);
   let names = (feelAt > 0 ? raw.slice(0, feelAt) : raw).replace(LEAD, '').trim();
-  let extra = feelAt > 0 ? raw.slice(feelAt).replace(/^\s*(?:with|but|that|which|in|for)\s+(?:an?|the|some|more|my)?\s*/i, '').trim() : '';
+  let extra = [feelAt > 0 ? raw.slice(feelAt).replace(/^\s*(?:with|but|that|which|in|for)\s+(?:an?|the|some|more|my)?\s*/i, '').trim() : '', bracketed].filter(Boolean).join(' ');
   if (!names || onlyVocab(names)) return null;
   const parts = names.split(JOIN).map((x) => x.trim()).filter(Boolean).slice(0, 4);
   if (parts.length === 1 && feelAt <= 0) return null; // already tried as a whole
-  const found = await Promise.all(parts.map((x) => (onlyVocab(x) ? Promise.resolve(null) : findArtist(x))));
+  const found = await Promise.all(parts.map((x) => (onlyVocab(x) ? Promise.resolve(null) : findArtist(x, log))));
   const artists = found.filter((a): a is { id: string; name: string } => a !== null);
   if (!artists.length) return null;
   // Parts that weren't artists are feel words too ("hyukoh and something upbeat").
@@ -179,7 +195,7 @@ export async function blendRadio(
       if (a.songsMore) list = await browseTopSongs(a.songsMore.id, a.songsMore.params).catch(() => a.songs);
       if (!list.length) list = a.songs;
       // Several named artists: a few each per batch; one artist: more of theirs.
-      const per = seeds.length === 1 ? (first ? 8 : 4) : first ? 5 : 2;
+      const per = seeds.length === 1 ? (first ? 12 : 5) : first ? 8 : 3;
       own[i] = list.filter((s) => isRealSong(s) && !heard.has(s.videoId) && !(feel.upbeat && SLOW.test(s.title))).slice(0, per);
       own[i].forEach((s) => heard.add(s.videoId));
       if (first) {
