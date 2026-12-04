@@ -115,7 +115,7 @@ const LEAD = /^(?:(?:play|start|make|give me)\s+)?(?:a|an|some)?\s*(?:radio|mix|
 
 export type ArtistSeeds = { artists: { id: string; name: string }[]; extra: string };
 
-// What the artist check saw, for the diary (client_events kind 'radio').
+// What the artist check saw, for the diary (client_events kind 'radio', one row per word radio).
 export type ArtistLog = { name: string; results: string[]; error?: string; hit?: string }[];
 
 const bare = (s: string) => simple(s.replace(/^the\s+/i, '').replace(/\s*\([^)]*\)\s*/g, ' '));
