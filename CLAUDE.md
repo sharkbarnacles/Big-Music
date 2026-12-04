@@ -1034,6 +1034,15 @@ Main tables: `tracks`, `track_sources`, `playlists`, `playlist_items`,
   −6 (`blendFeel`). State `p:` token gets `seeds`/`heard`. Tested
   (try-prompt.yml): the hyukoh + Sultan of the Disco prompt, "hyukoh", "wave
   to earth, se so neon but chill", "death cab for cutie"; "chill thai" unchanged.
+  **Follow-up (same night, owner typed "hyukoh + sultan of the disco (upbeat)"
+  and got BTS/RIIZE/beabadoobee = the plain word-radio path):** bracketed
+  words are now feel words, names are matched ignoring a leading "the" and
+  brackets, each artist search is retried once, and more of the named
+  artists' songs (8 each first batch / 3 later; one artist 12 / 5). **Diary:**
+  every word radio logs which way it went with what the artist searches
+  returned: `select at, message, detail from client_events where kind='radio'
+  order by at desc limit 10;` — if a blend falls back to a word radio in the
+  app but not in try-prompt.yml, the searches there show why.
 - **Whole discography (2026-11-19, owner: play an artist's whole discography,
   not just top songs; sortable by popular now / most plays / release order):**
   artist pages have a "Whole discography ›" card → `/web/songs/<UC id>?name=&sort=`
