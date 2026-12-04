@@ -1019,6 +1019,21 @@ Main tables: `tracks`, `track_sources`, `playlists`, `playlist_items`,
   11/50 songs from 2008–10; new top 49 all 2008–2011 (SS501, 2PM, TVXQ,
   Big Bang, early SHINee/SJ, OSTs). GitHub's runner got a 403 from the
   `next` endpoint once (rerun passed).
+- **Artist blend radios (2026-12-03, owner: "hyukoh + sultan of the disco with
+  an upbeat feel" had no song by either, drifted to Maroon 5/Panic! At The
+  Disco — the words went to playlist search):** `promptRadio` now checks
+  (after "similar to …") whether the words name artists: `findArtistSeeds`
+  in `lib/similarRadio.ts` tries the whole prompt as an artist (exact name on
+  YouTube Music), else cuts feel words (`FEEL_START`: with/but/that…, "for a…",
+  "… vibes") and splits names on + & , / x and plus meets vs (≤4); prompts made
+  only of mood/style/origin words (`isVocab`) and "my taste" prompts skip it.
+  `blendRadio`: named artists' top songs (5 each first batch, 2 later; 8/4 for
+  one artist; `heard` in state) woven ~1 in 3 with top songs of their "Fans
+  might also like" artists (shared by several named artists first, +3), taste
+  lift, feel words → genre tags (+3) and for upbeat words slow/ballad titles
+  −6 (`blendFeel`). State `p:` token gets `seeds`/`heard`. Tested
+  (try-prompt.yml): the hyukoh + Sultan of the Disco prompt, "hyukoh", "wave
+  to earth, se so neon but chill", "death cab for cutie"; "chill thai" unchanged.
 - **Whole discography (2026-11-19, owner: play an artist's whole discography,
   not just top songs; sortable by popular now / most plays / release order):**
   artist pages have a "Whole discography ›" card → `/web/songs/<UC id>?name=&sort=`
