@@ -8,6 +8,7 @@ import { usePlaylistPicker } from './PlaylistPicker';
 import QueueList from './QueueList';
 import SafeBoundary from './SafeBoundary';
 import { clientLog } from '@/lib/clientLog';
+import { applyChange, liveAhead, nextLive, planChange, queuedAhead, remapRun, type Run } from '@/lib/spotifyLineup';
 import { sourceId, sourceUrl, type TrackRowData } from '@/lib/tracks';
 import { smallCover } from '@/lib/img';
 import { splitTitle } from '@/lib/titles';
@@ -279,8 +280,9 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const tokenRef = useRef(0); // increases on every new play, so stale replies are ignored
   // The Spotify line-up: `ids` the songs it should play in order, `sent` how many
   // of them Spotify has been given so far (10 at a time; more get added while the hub is open).
-  // qd[k]: song k went into Spotify's own queue (plays right after the current song, before the rest of the list).
-  const runRef = useRef<{ ids: string[]; idx: number[]; sent: number; topping?: boolean; list?: boolean; ctx?: number; qd?: boolean[] } | null>(null);
+  const runRef = useRef<Run | null>(null); // what Spotify was given (lib/spotifyLineup.ts)
+  const resyncSeqRef = useRef(0);
+  const skippingRef = useRef(false); // moving past dropped songs right now
   // How many songs the hub added to Spotify's queue (to keep a list going)
   // that Spotify hasn't reached yet. Spotify keeps its queue across new
   // starts, so they'd play after the next start's first song (owner
@@ -826,7 +828,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       skipToldRef.current = true;
       showToast('Songs Spotify doesn’t have are skipped in Spotify mode. Tap one to hear it through YouTube.');
     }
-    runRef.current = { ids, idx, sent: 0, ctx: ids.length }; // sent 0 = still starting (no top-ups yet)
+    runRef.current = { ids, idx, sent: 0 }; // sent 0 = still starting (no top-ups yet)
     lastPlayedEndRef.current = false;
     // While it starts: the time stays where the song starts (it used to run
     // on from the previous song and show thousands of seconds), and the play
@@ -1709,7 +1711,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         // The whole list played and Spotify carried on with its own picks:
         // the hub takes over with the song after the list.
         lastPlayedEndRef.current = false;
-        const n = nextIndex(run.idx[run.idx.length - 1]);
+        const n = nextIndex(Math.max(...run.idx.slice(-60), indexRef.current));
         clientLog('spotify', 'list finished, hub continues', { next: n });
         if (n !== null) playAt(n, { reason: 'auto' });
         return;
@@ -1740,7 +1742,22 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         }
         return;
       }
+      if (run.drop?.[pos]) {
+        // A song that was moved back when you queued something: go past it to
+        // the song that should be next.
+        const to = nextLive(run, pos);
+        if (to >= 0) {
+          startedByRef.current = 'auto';
+          skipTo(run, pos, to);
+          if (document.hidden) claimLockScreen();
+        } else {
+          const n = nextIndex(indexRef.current);
+          if (n !== null) playAt(n, { reason: 'auto' });
+        }
+        return;
+      }
       const qi = run.idx[pos];
+      if (qi < 0) return;
       if (qi !== indexRef.current) {
         const auto = Date.now() - runStartedAtRef.current >= 5000;
         if (auto) startedByRef.current = 'auto'; // Spotify moved on by itself
@@ -1801,11 +1818,12 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     if (repeatRef.current === 'one' || pos < 0) return;
     // Queue songs play before the rest of the list, so only once the list's
     // own songs are done, and only when 2 or fewer are left.
-    if (pos < (run.ctx ?? run.ids.length) - 1 || run.ids.length - 1 - pos > 2) return;
+    const ahead = liveAhead(run, pos);
+    if (ahead.length > 2 || ahead.some((k) => !run.qd?.[k])) return;
     const q = queueRef.current;
     const add: { id: string; j: number }[] = [];
     let unknownAt = -1;
-    let j = run.idx[run.idx.length - 1] + 1;
+    let j = run.idx[ahead.length ? ahead[ahead.length - 1] : pos] + 1;
     for (; j < q.length && add.length < 4; j++) {
       const t = q[j];
       if (!sourceId(t, 'spotify') && !spotifyMatchRef.current.has(t.id)) {
@@ -1851,7 +1869,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     } finally {
       extendingRef.current = false;
     }
-    if (added) clientLog('spotify', 'line-up extended', { added, songsAhead: run.ids.length - 1 - pos });
+    if (added) clientLog('spotify', 'line-up extended', { added, songsAhead: liveAhead(run, pos).length });
   };
 
   // Looks up Spotify versions of the coming songs in the background, a batch
@@ -1885,47 +1903,67 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   // give Spotify the new line-up, continuing the current song where it is.
   const resyncSpotify = () => {
     if (engineRef.current !== 'spotify' || !runRef.current) return;
+    const seq = ++resyncSeqRef.current;
     // New songs from YouTube get their Spotify versions looked up first.
-    findSpotifyVersions(indexRef.current).then(resyncNow);
+    findSpotifyVersions(indexRef.current).then(async () => {
+      // A start or another change is on its way to Spotify: wait for it (up to
+      // 6 s) instead of restarting the song. Only the newest change goes on;
+      // it covers the earlier ones.
+      for (let n = 0; n < 40 && (extendingRef.current || startingRef.current || skippingRef.current); n++) {
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      if (seq === resyncSeqRef.current) resyncNow();
+    });
   };
-  // Songs in Spotify's own queue that it hasn't reached yet (they survive a new start).
-  function queuedAhead(run: NonNullable<typeof runRef.current>, pos: number) {
-    let n = 0;
-    for (let k = pos + 1; k < run.ids.length; k++) if (run.qd?.[k]) n++;
-    return n;
-  }
-  // Play next / Add to queue in the in-hub player (owner 2026-12-04: "a hitch
-  // when I queue a song to play next" — the hub restarted the current song to
-  // hand Spotify a new list). Now the new songs go into Spotify's own queue,
-  // which plays them right after the current song without touching it.
-  // Spotify plays its queue first-in first-out, so this only works when the
-  // new songs come right after the songs already queued; otherwise false.
-  const queueIntoSpotify = async (ids: string[], hub: { id: string; j: number }[]): Promise<boolean> => {
+  // Moves Spotify from line-up position `from` to `to`, past dropped songs in
+  // between, with the sound off when there's more than one step.
+  const skipTo = async (run: Run, from: number, to: number) => {
+    const p = sdkPlayerRef.current;
+    if (!p?.nextTrack || skippingRef.current) return;
+    skippingRef.current = true;
+    const token = ++tokenRef.current;
+    runStartedAtRef.current = Date.now();
+    expectPosRef.current = to;
+    const hubAt = run.idx[to];
+    setI(hubAt);
+    setProgress(0);
+    posRef.current = { ms: 0, at: Date.now() };
+    setDuration(queueRef.current[hubAt]?.duration_ms ?? 0);
+    clientLog('spotify', 'moving past re-ordered songs', { songs: to - from });
+    try {
+      await p.setVolume?.(0).catch?.(() => {});
+      for (let k = from; k < to; k++) {
+        if (token !== tokenRef.current || runRef.current !== run) return;
+        await p.nextTrack();
+        if (k + 1 < to) await new Promise((r) => setTimeout(r, 200));
+      }
+    } catch {
+      if (token === tokenRef.current && runRef.current === run) playAt(hubAt, { back: true });
+    } finally {
+      skippingRef.current = false;
+      setTimeout(unmute, 250);
+    }
+  };
+
+  // Play next / Add to queue / moving or removing a queued song in the in-hub
+  // player: changes what comes next through Spotify's own queue, so the
+  // current song is never touched (the plan is made in lib/spotifyLineup.ts).
+  // Returns null when done, else the reason a restart is needed.
+  const queueIntoSpotify = async (ids: string[], hub: { id: string; j: number }[]): Promise<string | null> => {
     const run = runRef.current;
     const device = sdkDeviceRef.current;
-    if (!run?.list || !sdkLiveRef.current || !device || extendingRef.current || startingRef.current || repeatRef.current === 'one') return false;
+    if (!run?.list || !sdkLiveRef.current || !device) return 'not the in-hub player';
+    if (extendingRef.current || startingRef.current) return 'busy';
+    if (repeatRef.current === 'one') return 'repeat one';
+    if (run.sent < run.ids.length) return 'list not fully sent';
     const pos = run.idx.indexOf(indexRef.current);
-    if (pos < 0 || run.sent < run.ids.length) return false;
-    const remaining = run.ids.slice(pos);
-    if (ids[0] !== remaining[0]) return false;
-    let m = 0; // songs already in Spotify's queue right after the current one
-    while (run.qd?.[pos + 1 + m]) m++;
-    if (ids.slice(1, 1 + m).join() !== remaining.slice(1, 1 + m).join()) return false;
-    const rest = remaining.slice(1 + m);
-    let n = 0;
-    for (let tryN = 1; tryN <= 20 && !n; tryN++) {
-      const after = ids.slice(1 + m + tryN);
-      const k = Math.min(after.length, rest.length);
-      if (ids.length >= 1 + m + tryN && after.slice(0, k).join() === rest.slice(0, k).join()) n = tryN;
-    }
-    if (!n) return false;
-    const fresh = ids.slice(1 + m, 1 + m + n);
-    const total = remaining.length + n;
-    if (hub.length < total) return false; // the hub's window is shorter than Spotify's list: start again instead
+    const plan = planChange(run, pos, ids, hub.length);
+    if (typeof plan === 'string') return plan;
     extendingRef.current = true;
     let queued = 0;
+    let status = 0;
     try {
-      for (const id of fresh) {
+      for (const id of plan.add) {
         let ok = false;
         for (let attempt = 0; attempt < 2 && !ok; attempt++) {
           const t = await getSpotifyToken(attempt > 0);
@@ -1934,6 +1972,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
             `https://api.spotify.com/v1/me/player/queue?uri=${encodeURIComponent(`spotify:track:${id}`)}&device_id=${encodeURIComponent(device)}`,
             { method: 'POST', headers: { Authorization: `Bearer ${t}` } },
           ).catch(() => null);
+          status = r?.status ?? 0;
           if (r?.ok) ok = true;
           else if (r?.status !== 401) break;
         }
@@ -1943,35 +1982,15 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     } finally {
       extendingRef.current = false;
     }
-    if (runRef.current !== run) return true;
-    // The line-up as Spotify will now play it: current, queued, new, the rest.
-    const oldQd = run.qd ?? [];
-    const insertAt = pos + 1 + m;
-    run.ids.splice(insertAt, 0, ...fresh.slice(0, queued));
-    run.qd = [...oldQd.slice(0, insertAt), ...fresh.slice(0, queued).map(() => true), ...oldQd.slice(insertAt)];
-    if ((run.ctx ?? run.ids.length) > insertAt - 1) run.ctx = (run.ctx ?? 0) + queued;
-    run.sent = run.ids.length;
+    if (runRef.current !== run) return null;
+    const all = queued === plan.add.length;
+    applyChange(run, { ...plan, drop: all ? plan.drop : [], add: plan.add.slice(0, queued) });
     remapRun(run, pos, hub);
-    pendingExtrasRef.current = queuedAhead(run, pos);
-    if (queued < fresh.length) {
-      clientLog('spotify', 'queueing next songs refused, starting again', { queued, wanted: fresh.length });
-      return false;
-    }
-    clientLog('spotify', 'queued without restarting', { songs: queued, alreadyQueued: m });
-    return true;
+    pendingExtrasRef.current = queuedAhead(run, Math.max(pos, run.idx.indexOf(indexRef.current)));
+    if (!all) return `queueing refused (${status})`;
+    clientLog('spotify', 'queued without restarting', { songs: queued, movedBack: plan.drop.length });
+    return null;
   };
-  // After songs were added to the hub's queue, its positions moved: point
-  // Spotify's line-up (from the current song on) at the right hub songs again.
-  function remapRun(run: NonNullable<typeof runRef.current>, pos: number, hub: { id: string; j: number }[]) {
-    let h = 0;
-    for (let k = pos; k < run.ids.length; k++) {
-      let f = h;
-      while (f < hub.length && hub[f].id !== run.ids[k]) f++;
-      if (f >= hub.length) continue;
-      run.idx[k] = hub[f].j;
-      h = f + 1;
-    }
-  }
 
   const resyncNow = () => {
     if (engineRef.current !== 'spotify' || !runRef.current) return;
@@ -1986,7 +2005,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     }
     const run = runRef.current;
     const start = run.idx.indexOf(indexRef.current);
-    const remaining = start >= 0 ? run.ids.slice(start) : [];
+    const remaining = start >= 0 ? [run.ids[start], ...liveAhead(run, start).map((k) => run.ids[k])] : [];
     // Compare only the songs both cover (Spotify may already have more queued,
     // or the hub may know more): a real change is a different song in there.
     const k = Math.min(ids.length, remaining.length);
@@ -1995,9 +2014,10 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       remapRun(run, start, hub);
       return;
     }
-    queueIntoSpotify(ids, hub).then((done) => {
-      if (done || engineRef.current !== 'spotify' || runRef.current !== run) return;
+    queueIntoSpotify(ids, hub).then((why) => {
+      if (why === null || engineRef.current !== 'spotify' || runRef.current !== run) return;
       const wasPlaying = playingRef.current;
+      clientLog('spotify', 'restarting the song to change what’s next', { why });
       playAt(indexRef.current, { positionMs: currentProgress() }).then(() => {
         if (!wasPlaying) {
           clientLog('spotify', 'paused after re-sync (was paused before)');
@@ -2090,16 +2110,23 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     // Spotify's list: just skip (instant, no new start).
     const run = runRef.current;
     const p = sdkPlayerRef.current;
-    if (engineRef.current === 'spotify' && sdkLiveRef.current && p?.nextTrack && run?.list && !startingRef.current && run.sent >= run.ids.length) {
+    if (engineRef.current === 'spotify' && sdkLiveRef.current && p?.nextTrack && run?.list && !startingRef.current && !skippingRef.current && run.sent >= run.ids.length) {
       const pos = run.idx.indexOf(indexRef.current);
-      if (pos >= 0 && pos + 1 < run.ids.length) {
-        const n = run.idx[pos + 1]; // the next song Spotify has (songs it lacks are skipped)
+      const to = pos >= 0 ? nextLive(run, pos) : -1;
+      if (to >= 0 && run.idx[to] >= 0) {
+        const n = run.idx[to]; // the next song Spotify has (songs it lacks are skipped)
         const leaving = queueRef.current[indexRef.current];
         if (leaving) historyRef.current.push(leaving);
         userPausedRef.current = false;
+        if (to > pos + 1) {
+          startedByRef.current = 'next';
+          skipTo(run, pos, to);
+          claimLockScreen();
+          return;
+        }
         ++tokenRef.current; // any check still waiting from the last start is now out of date
         runStartedAtRef.current = Date.now();
-        expectPosRef.current = pos + 1;
+        expectPosRef.current = to;
         setI(n);
         setProgress(0);
         posRef.current = { ms: 0, at: Date.now() };

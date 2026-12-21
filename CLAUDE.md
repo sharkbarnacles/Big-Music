@@ -1055,6 +1055,23 @@ Main tables: `tracks`, `track_sources`, `playlists`, `playlist_items`,
   refused queue call) still restarts as before. A song Spotify doesn't have
   (YouTube-only) no longer changes Spotify at all, only the positions.
   Diary: 'queued without restarting'.
+- **Queueing without a restart, part 2 (2026-12-21, owner: "songs still hitch
+  when i queue anything"):** the 12-04 fix still fell back to a restart of the
+  current song (silently, not in the diary) when (1) `extendSpotify` had already
+  put up to 4 upcoming songs in Spotify's queue (nearly always in short
+  lists/radios) and Play next had to go before them, (2) a second Play next went
+  before the first, (3) a start or extension was still under way. Also a bug:
+  `qd[]` had gaps, so queued songs were marked at the wrong position (diary
+  always said alreadyQueued 0). Now `lib/spotifyLineup.ts` (`planChange`,
+  `applyChange`, `remapRun`; no React, so testable with node) plans the change:
+  Spotify's queue is add-only, so songs now in the wrong place get `drop[k]`
+  (idx -1) and are queued again in the right place; when a dropped one comes up
+  (`applySpotify`) or on Next, `skipTo` moves past them muted ('moving past
+  re-ordered songs'). `resyncSpotify` waits ≤6 s for a start/extension; newest
+  change wins. `run.ctx` is gone. Still restarts: shuffle, reordering songs of
+  the original list, repeat-one, refused queue calls; every one now logs
+  'restarting the song to change what’s next' with `why`. Simulated only;
+  not yet tested by the owner on the phone.
 - **Whole discography (2026-11-19, owner: play an artist's whole discography,
   not just top songs; sortable by popular now / most plays / release order):**
   artist pages have a "Whole discography ›" card → `/web/songs/<UC id>?name=&sort=`
