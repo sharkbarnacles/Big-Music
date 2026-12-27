@@ -533,7 +533,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       const res = await fetch('/api/spotify/match', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ songs: want.map((t) => ({ key: t.id, title: t.title, artist: t.artist })) }),
+        body: JSON.stringify({ songs: want.map((t) => ({ key: t.id, title: t.title, artist: t.artist, durationMs: t.duration_ms ?? null })) }),
         signal: ctrl.signal,
       });
       clearTimeout(timer);

@@ -1084,9 +1084,18 @@ Main tables: `tracks`, `track_sources`, `playlists`, `playlist_items`,
   "Love Shot"). **Library first:** your own Spotify-imported songs by the same
   artist are checked before any search (no Spotify call). Nulls saved before
   2026-12-27 05:00 UTC are looked up again (`RECHECK_NULLS_BEFORE`). Tested the
-  comparison with node on 13 cases (`_test` export). Still unmatched: songs
-  credited to a different artist on Spotify (BIGBANG "High High" = GD&TOP,
-  엠블랙 = MBLAQ).
+  comparison with node on 13 cases (`_test` export).
+  **v3, same day (owner: "tackle those as well"):** if the artist's own name
+  finds nothing, (2) `artistAliases` asks Spotify's artist search for the
+  names Spotify uses (엠블랙 → MBLAQ; top hit + exact matches, cached in
+  `spotify_matches` as `@artist|<name>` with a JSON list) and searches with
+  those; (3) songs credited to someone else (BIGBANG "High High" = GD&TOP):
+  `track:<title>` search, accepted only with an identical name (`sameName`,
+  ≥5 letters) **and** the same length within 2.5 s (the player now sends
+  `durationMs`). Each answer is saved as soon as it's found; searching stops
+  after 20 s per request. Nulls before 2026-12-27 05:30 UTC are re-checked.
+  Still can't match: very short names by another artist (e.g. "쩔어" M/V by
+  GD&TOP — name too short and the M/V is longer than the song).
 - **Whole discography (2026-11-19, owner: play an artist's whole discography,
   not just top songs; sortable by popular now / most plays / release order):**
   artist pages have a "Whole discography ›" card → `/web/songs/<UC id>?name=&sort=`

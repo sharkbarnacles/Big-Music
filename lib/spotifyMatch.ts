@@ -15,11 +15,12 @@ import { db } from './db';
 import { spotifyFetch } from './spotifyPlayer';
 import { splitTitle } from './titles';
 
-export type MatchAsk = { key: string; title: string; artist: string };
+export type MatchAsk = { key: string; title: string; artist: string; durationMs?: number | null };
 
 // "Not on Spotify" answers saved before this moment came from the old,
 // stricter comparison and are looked up again.
-const RECHECK_NULLS_BEFORE = Date.parse('2026-12-27T05:00:00Z');
+// v3 (artist aliases + same-length fallback) raised this again.
+const RECHECK_NULLS_BEFORE = Date.parse('2026-12-27T05:30:00Z');
 
 // Lower case, accents and brackets dropped, letters and digits only (any script).
 function simple(s: string): string {
@@ -131,22 +132,110 @@ function searchTitles(title: string, artist: string): string[] {
   return [...new Set(out.filter((s) => s.length >= 2))].slice(0, 3);
 }
 
-async function search(title: string, artist: string): Promise<string | null | 'busy'> {
+// The names Spotify uses for an artist: YouTube often writes them in the
+// artist's own script (엠블랙) where Spotify uses the Latin name (MBLAQ).
+// Spotify's artist search knows both, so its top hits are taken as aliases.
+// Remembered in spotify_matches under "@artist|<name>" (spotify_id = JSON list).
+const aliasCache = new Map<string, string[]>();
+async function artistAliases(artist: string): Promise<string[] | 'busy'> {
+  const name = firstArtist(cleanArtist(artist));
+  const key = `@artist|${simple(name)}`;
+  if (aliasCache.has(key)) return aliasCache.get(key)!;
+  const { data } = await db().from('spotify_matches').select('spotify_id').eq('match_key', key).maybeSingle();
+  if (data?.spotify_id) {
+    try {
+      const list = JSON.parse(data.spotify_id);
+      if (Array.isArray(list)) {
+        aliasCache.set(key, list);
+        return list;
+      }
+    } catch {
+      /* look again */
+    }
+  }
+  const res = await spotifyFetch(`/search?type=artist&limit=3&q=${encodeURIComponent(name)}`);
+  if (res.status === 429) return 'busy';
+  const body = res.ok ? await res.json().catch(() => ({})) : {};
+  const items: any[] = body.artists?.items ?? [];
+  // The top hit, plus any other hit whose name matches ours outright.
+  const names = items
+    .filter((it, i) => it?.name && (i === 0 || artistFits([it.name], name)))
+    .map((it) => it.name as string)
+    .filter((n) => !artistFits([n], name)) // only names that differ from ours
+    .slice(0, 2);
+  aliasCache.set(key, names);
+  await db().from('spotify_matches').upsert({ match_key: key, spotify_id: JSON.stringify(names), checked_at: new Date().toISOString() }, { onConflict: 'match_key' });
+  return names;
+}
+
+type Item = { id: string; name: string; artists: string[]; durationMs: number };
+async function query(q: string): Promise<Item[] | 'busy' | null> {
+  const res = await spotifyFetch(`/search?type=track&limit=10&q=${encodeURIComponent(q)}`);
+  if (res.status === 429) return 'busy';
+  if (!res.ok) return null;
+  const body = await res.json().catch(() => ({}));
+  return (body.tracks?.items ?? [])
+    .filter((it: any) => it?.id)
+    .map((it: any) => ({
+      id: it.id,
+      name: it.name ?? '',
+      artists: (it.artists ?? []).map((x: any) => x?.name ?? ''),
+      durationMs: it.duration_ms ?? 0,
+    }));
+}
+const pause = (ms: number) => new Promise((ok) => setTimeout(ok, ms));
+
+async function search(title: string, artist: string, durationMs?: number | null): Promise<string | null | 'busy'> {
   const a = firstArtist(cleanArtist(artist));
   const titles = searchTitles(title, artist);
-  const queries = [...titles.map((t) => `track:${t} artist:${a}`), `${titles[0]} ${a}`];
-  for (const q of queries) {
-    const res = await spotifyFetch(`/search?type=track&limit=10&q=${encodeURIComponent(q)}`);
-    if (res.status === 429) return 'busy';
-    if (!res.ok) return null;
-    const body = await res.json().catch(() => ({}));
-    const hit = (body.tracks?.items ?? []).find(
-      (it: any) => it?.id && fits(it.name ?? '', (it.artists ?? []).map((x: any) => x?.name ?? ''), title, artist),
-    );
-    if (hit) return hit.id as string;
-    await new Promise((ok) => setTimeout(ok, 150));
+  // 1. By the artist's name as YouTube writes it.
+  for (const q of [...titles.map((t) => `track:${t} artist:${a}`), `${titles[0]} ${a}`]) {
+    const items = await query(q);
+    if (items === 'busy') return 'busy';
+    if (items === null) return null;
+    const hit = items.find((it) => fits(it.name, it.artists, title, artist));
+    if (hit) return hit.id;
+    await pause(150);
+  }
+  // 2. By the names Spotify uses for that artist (엠블랙 → MBLAQ).
+  const aliases = await artistAliases(artist);
+  if (aliases === 'busy') return 'busy';
+  for (const alias of aliases) {
+    for (const t of titles.slice(0, 2)) {
+      const items = await query(`track:${t} artist:${alias}`);
+      if (items === 'busy') return 'busy';
+      if (items === null) break;
+      const hit = items.find((it) => fits(it.name, it.artists, title, alias));
+      if (hit) return hit.id;
+      await pause(150);
+    }
+  }
+  // 3. Credited to someone else on Spotify (a sub-unit: BIGBANG's "High High"
+  // is GD&TOP's): same name and the same length, to the second or two. Only
+  // for names long enough not to be a common word, and when we know the length.
+  if (durationMs && durationMs > 60_000) {
+    const tidy = tidyTitle(title, artist);
+    if (letters(tidy).length >= 5) {
+      for (const t of titles.slice(0, 2)) {
+        const items = await query(`track:${t}`);
+        if (items === 'busy') return 'busy';
+        if (items === null) break;
+        const hit = items.find(
+          (it) => Math.abs(it.durationMs - durationMs) <= 2500 && sameName(tidy, it.name),
+        );
+        if (hit) return hit.id;
+        await pause(150);
+      }
+    }
   }
   return null;
+}
+
+// Stricter than titleFits: one of the whole names must be identical (no prefixes).
+function sameName(ours: string, theirs: string): boolean {
+  const a = titleForms(ours);
+  const b = new Set([...titleForms(theirs), ...titleForms(theirs.replace(/\s+-\s+.*$/, ''))]);
+  return [...a].some((f) => f.length >= 5 && b.has(f));
 }
 
 // Your own Spotify songs by these artists (imported from Spotify), to match
@@ -213,23 +302,29 @@ export async function matchSongs(asks: MatchAsk[], budget = 12): Promise<Record<
     }
   }
 
+  // Library finds first, then each search answer is saved as soon as it's
+  // known: a long round (many songs, several tries each) must not lose its
+  // work if the request is cut off. Searching stops after ~20 s.
+  if (fresh.length) await db().from('spotify_matches').upsert(fresh, { onConflict: 'match_key' });
+  const deadline = Date.now() + 20_000;
   let left = budget;
   for (const mk of keys) {
     let id: string | null | undefined = known.get(mk);
     if (id === undefined) {
-      if (left-- <= 0) continue;
+      if (left-- <= 0 || Date.now() > deadline) continue;
       const a = byMk.get(mk)![0];
-      const r = await search(a.title, a.artist);
+      const r = await search(a.title, a.artist, a.durationMs);
       if (r === 'busy') break; // Spotify wants a pause: stop looking for now
       id = r;
-      fresh.push({ match_key: mk, spotify_id: id, checked_at: now });
-      await new Promise((ok) => setTimeout(ok, 250));
+      await db()
+        .from('spotify_matches')
+        .upsert({ match_key: mk, spotify_id: id, checked_at: new Date().toISOString() }, { onConflict: 'match_key' });
+      await pause(250);
     }
     for (const a of byMk.get(mk)!) out[a.key] = id;
   }
-  if (fresh.length) await db().from('spotify_matches').upsert(fresh, { onConflict: 'match_key' });
   return out;
 }
 
 // For tests (scripts/try_match.mts).
-export const _test = { titleForms, tidyTitle, fits, searchTitles };
+export const _test = { titleForms, tidyTitle, fits, searchTitles, sameName };
