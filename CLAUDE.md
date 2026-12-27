@@ -1072,6 +1072,21 @@ Main tables: `tracks`, `track_sources`, `playlists`, `playlist_items`,
   the original list, repeat-one, refused queue calls; every one now logs
   'restarting the song to change what’s next' with `why`. Simulated only;
   not yet tested by the owner on the phone.
+- **Spotify versions of K-pop / bilingual titles (2026-12-27, owner: a playlist
+  played only YouTube versions in Spotify mode though Spotify has the songs):**
+  `spotify_matches` had them as "not on Spotify" (null) because v1 needed the
+  whole title to match: YouTube "화장을 하고 Graze" / "두 개의 달이 뜨는 밤 Two
+  Moons" / "믿어요" vs Spotify "Graze" / "Two Moons" / "Believe (믿어요)", and
+  nulls were never retried. `lib/spotifyMatch.ts` v2: titles compared by
+  `titleForms` (whole, bracket contents, each script's part; Spotify's
+  " - Korean Ver." tails dropped), `tidyTitle` drops "Artist - " prefixes and
+  "M/V", searches try each part, prefix matches need ≥75% overlap ("Love" ≠
+  "Love Shot"). **Library first:** your own Spotify-imported songs by the same
+  artist are checked before any search (no Spotify call). Nulls saved before
+  2026-12-27 05:00 UTC are looked up again (`RECHECK_NULLS_BEFORE`). Tested the
+  comparison with node on 13 cases (`_test` export). Still unmatched: songs
+  credited to a different artist on Spotify (BIGBANG "High High" = GD&TOP,
+  엠블랙 = MBLAQ).
 - **Whole discography (2026-11-19, owner: play an artist's whole discography,
   not just top songs; sortable by popular now / most plays / release order):**
   artist pages have a "Whole discography ›" card → `/web/songs/<UC id>?name=&sort=`
